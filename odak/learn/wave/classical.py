@@ -1,5 +1,8 @@
-import torch
 import itertools
+
+import torch
+import torch.nn.functional as F
+
 from .util import (
     set_amplitude,
     generate_complex_field,
@@ -1352,6 +1355,195 @@ def shifted_band_limited_angular_spectrum(
     )
     result = custom(field, H, zero_padding=zero_padding, aperture=aperture)
     return result
+
+
+def shifted_tilted_band_limited_angular_spectrum(
+    field,
+    k,
+    distance,
+    dx,
+    wavelength,
+    rotation_matrix,
+    offset_fx=0.0,
+    offset_fy=0.0,
+    zero_padding=False,
+    aperture=1.0,
+    weight=False,
+):
+    """
+    Propagate a carrier-shifted field to a tilted destination plane in one
+    angular-spectrum calculation.
+
+    The destination-plane convention is
+
+    ``p_source(x_t, y_t) = [0, 0, distance]^T + rotation_matrix @ [x_t, y_t, 0]^T``.
+
+    Consequently, invariance of the plane-wave phase gives
+    ``f_target = rotation_matrix.T @ f_source``.  The source physical frequency
+    is formed by adding ``offset_fx`` and ``offset_fy`` to the sampled residual
+    frequencies before this transform.  The transformed carrier is then
+    subtracted so that the destination spectrum remains in Odak's residual,
+    baseband representation.  The identity rotation therefore reproduces
+    ``shifted_band_limited_angular_spectrum``.
+
+    The transformed samples do not generally fall on the destination FFT grid.
+    This function uses bilinear ``torch.nn.functional.grid_sample`` interpolation
+    of the real and imaginary spectrum independently, with zeros outside the
+    sampled source spectrum and no periodic wrapping.  Optional density
+    weighting follows from invariance of solid-angle area on the wavevector
+    sphere,
+
+    ``dfx_s dfy_s / fz_s = dfx_t dfy_t / fz_t``.
+
+    Thus, when ``weight=True``, the resampled target spectrum is multiplied by
+    ``abs(fz_s / fz_t)``, the Jacobian determinant
+    ``abs(d(fx_s, fy_s) / d(fx_t, fy_t))``.  The default is ``False`` for
+    backward compatibility.
+
+    Parameters
+    ----------
+    field            : torch.complex
+                       Complex residual/baseband field [m x n].
+    k                : odak.wave.wavenumber
+                       Wave number of the wave. Kept for API consistency with
+                       Odak's other propagation functions.
+    distance         : float
+                       Distance from the source origin to the target-plane centre.
+    dx               : float
+                       Pixel pitch in metres on both source and target grids.
+    wavelength       : float
+                       In-medium wavelength in metres.
+    rotation_matrix  : torch.Tensor
+                       Differentiable 3 x 3 matrix whose columns are the target
+                       axes expressed in source coordinates.
+    offset_fx        : float
+                       Source carrier frequency along X in cycles per metre.
+    offset_fy        : float
+                       Source carrier frequency along Y in cycles per metre.
+    zero_padding     : bool
+                       Zero pad the transformed spectrum before the inverse FFT.
+    aperture         : torch.Tensor or float
+                       Fourier-domain aperture, following ``custom`` semantics.
+    weight           : bool
+                       Apply the source-to-target spectral-coordinate Jacobian.
+
+    Returns
+    -------
+    result           : torch.complex
+                       Complex residual/baseband field on the tilted target plane.
+
+    Raises
+    ------
+    TypeError
+        If ``field``, ``rotation_matrix``, or ``weight`` has an unsupported type.
+    ValueError
+        If tensor shapes, scalar parameters, or the rotation matrix are invalid.
+    """
+    if not isinstance(field, torch.Tensor):
+        raise TypeError("expected field to be torch.Tensor, got {}".format(type(field).__name__))
+    if not torch.is_complex(field):
+        raise TypeError("expected field to be complex, got {}".format(field.dtype))
+    if field.ndim != 2:
+        raise ValueError("field must have shape [m, n]")
+    if not isinstance(rotation_matrix, torch.Tensor):
+        raise TypeError("expected rotation_matrix to be torch.Tensor, got {}".format(type(rotation_matrix).__name__))
+    if rotation_matrix.shape != (3, 3):
+        raise ValueError("rotation_matrix must have shape [3, 3]")
+    if not isinstance(weight, bool):
+        raise TypeError("expected weight to be bool, got {}".format(type(weight).__name__))
+    if dx <= 0.0 or wavelength <= 0.0:
+        raise ValueError("dx and wavelength must be positive")
+    if not torch.isfinite(rotation_matrix).all():
+        raise ValueError("rotation_matrix must contain only finite values")
+
+    rows, columns = field.shape
+    real_dtype = field.real.dtype
+    device = field.device
+    rotation_matrix = rotation_matrix.to(device=device, dtype=real_dtype)
+
+    # Match the existing shifted-BASM grid exactly. Dimension 0 is physical Y
+    # (rows/FY), while dimension 1 is physical X (columns/FX).
+    y_extent = dx * float(rows)
+    x_extent = dx * float(columns)
+    fy = torch.linspace(
+        -1 / (2 * dx) + 0.5 / (2 * y_extent),
+        1 / (2 * dx) - 0.5 / (2 * y_extent),
+        rows,
+        dtype=real_dtype,
+        device=device,
+    )
+    fx = torch.linspace(
+        -1 / (2 * dx) + 0.5 / (2 * x_extent),
+        1 / (2 * dx) - 0.5 / (2 * x_extent),
+        columns,
+        dtype=real_dtype,
+        device=device,
+    )
+    FY, FX = torch.meshgrid(fy, fx, indexing="ij")
+
+    offset_fx = torch.as_tensor(offset_fx, dtype=real_dtype, device=device)
+    offset_fy = torch.as_tensor(offset_fy, dtype=real_dtype, device=device)
+    inverse_wavelength_squared = 1.0 / wavelength**2
+    carrier_fz_squared = inverse_wavelength_squared - offset_fx**2 - offset_fy**2
+    if bool((carrier_fz_squared < 0.0).item()):
+        raise ValueError("carrier frequency must lie inside the propagating region")
+    carrier_source = torch.stack((offset_fx, offset_fy, torch.sqrt(carrier_fz_squared)))
+    carrier_target = torch.matmul(rotation_matrix.transpose(0, 1), carrier_source)
+
+    # grid_sample gathers source values for each regular target bin. Invert
+    # f_target = R.T @ f_source by constructing the target physical wavevector
+    # and applying f_source = R @ f_target. The positive target-normal branch is
+    # continuous around the transformed carrier for the supported moderate tilts.
+    target_fx = FX + carrier_target[0]
+    target_fy = FY + carrier_target[1]
+    target_fz_squared = inverse_wavelength_squared - target_fx**2 - target_fy**2
+    target_propagating = target_fz_squared >= 0.0
+    target_fz = torch.sqrt(torch.clamp(target_fz_squared, min=0.0))
+    target_frequency = torch.stack((target_fx, target_fy, target_fz), dim=0)
+    source_frequency = torch.einsum("ij,jhw->ihw", rotation_matrix, target_frequency)
+    source_fx_residual = source_frequency[0] - offset_fx
+    source_fy_residual = source_frequency[1] - offset_fy
+
+    grid_x = 2.0 * (source_fx_residual - fx[0]) / (fx[-1] - fx[0]) - 1.0
+    grid_y = 2.0 * (source_fy_residual - fy[0]) / (fy[-1] - fy[0]) - 1.0
+    interpolation_grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(0)
+
+    kernel = get_shifted_band_limited_angular_spectrum_kernel(
+        nu=rows,
+        nv=columns,
+        dx=dx,
+        wavelength=wavelength,
+        distance=distance,
+        offset_fx=offset_fx,
+        offset_fy=offset_fy,
+        device=device,
+    ).to(field.dtype)
+    source_spectrum = torch.fft.fftshift(torch.fft.fft2(field)) * kernel * aperture * aperture
+    source_spectrum = source_spectrum.unsqueeze(0).unsqueeze(0)
+    target_spectrum_real = F.grid_sample(
+        source_spectrum.real, interpolation_grid, mode="bilinear", padding_mode="zeros", align_corners=True
+    )
+    target_spectrum_imag = F.grid_sample(
+        source_spectrum.imag, interpolation_grid, mode="bilinear", padding_mode="zeros", align_corners=True
+    )
+    target_spectrum = torch.complex(target_spectrum_real, target_spectrum_imag).squeeze(0).squeeze(0)
+    forward_source = source_frequency[2] >= 0.0
+    physical_support = target_propagating & forward_source
+    target_spectrum = target_spectrum * physical_support.to(target_spectrum.dtype)
+    if weight:
+        # Rotation preserves spherical area: dfs_x dfs_y / fs_z =
+        # dft_x dft_y / ft_z. Therefore the target-coordinate spectrum needs
+        # |d(fs_x, fs_y) / d(ft_x, ft_y)| = |fs_z / ft_z|.
+        safe_target_fz = torch.clamp(torch.abs(target_fz), min=torch.finfo(real_dtype).eps)
+        jacobian = torch.where(
+            physical_support,
+            torch.abs(source_frequency[2]) / safe_target_fz,
+            torch.zeros_like(target_fz),
+        )
+        target_spectrum = target_spectrum * jacobian.to(target_spectrum.dtype)
+    if zero_padding:
+        target_spectrum = zero_pad(target_spectrum)
+    return torch.fft.ifft2(torch.fft.ifftshift(target_spectrum))
 
 
 def gerchberg_saxton(
